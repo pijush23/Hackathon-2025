@@ -1,0 +1,17 @@
+numpy
+pandas
+httpx
+requests
+requests-oauthlib
+openai
+python-dotenv
+pyPDF2
+uvicorn
+gunicorn
+fastapi
+spacy
+ydata-profiling
+python-multipart
+DataProfiler
+tensorflow
+sklearn
