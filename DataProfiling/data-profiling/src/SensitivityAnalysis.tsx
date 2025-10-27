@@ -43,7 +43,7 @@ export default function SensitivityAnalysis() {
     try {
       setLoading(true);
       const response = await axios.post<SensitivityResult[]>(
-        "http://127.0.0.1:8090/analyze/",
+        "http://127.0.0.1:8090/analyze/sentivity",
         formData,
         { headers: { "Content-Type": "multipart/form-data" } }
       );

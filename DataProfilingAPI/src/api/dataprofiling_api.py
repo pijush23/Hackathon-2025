@@ -1,22 +1,22 @@
 from fastapi import FastAPI, UploadFile, File,APIRouter,Request,Depends,Form,HTTPException
-from fastapi.responses import JSONResponse
-from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse,StreamingResponse, JSONResponse
 import pandas as pd
 from ydata_profiling import ProfileReport
 from dataprofiler import Data, Profiler,DataLabeler
 import tempfile
-import shutil
 import os
-from openai import OpenAI
-from io import BytesIO
+import io
+import google.generativeai as genai
+import json
+from src.configuration.setting import Config
+
+CONFIG_VALUE=Config()
 
 router = APIRouter()
-os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"  # suppress TF warnings
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = CONFIG_VALUE.TF_CPP_MIN_LOG_LEVEL  # suppress TF warnings
 
-client = OpenAI()
-
-
+genai.configure(api_key=CONFIG_VALUE.API_KEY)
+DATAFRAME = None
 
 custom_phi_rules = {
     "SSN": r"\b\d{3}-\d{2}-\d{4}\b",
@@ -35,53 +35,11 @@ custom_phi_rules = {
 def home():
     return {"message": "Data Profiling API is active"}
 
-@router.post("/profile/upload", response_class=HTMLResponse)
-async def profile_from_upload(file: UploadFile = File(...)):
-    """
-    Accepts a CSV upload, generates a profiling report,
-    saves the HTML report in a specific folder, and returns it.
-    """
-    # Save uploaded CSV to SAVE_DIR
-    # Specify the folder where CSV and HTML reports should be saved
-
-    UPLOAD_DIR = "D:\\Hackathon-2025\\DataProfilingAPI\\src\\data\\"
-
-    SAVE_DIR = "D:\\Hackathon-2025\\DataProfiling\\data-profiling\\public\\reports\\"
-    os.makedirs(SAVE_DIR, exist_ok=True)  # create folder if it doesn't exist
-
-    csv_path = os.path.join(SAVE_DIR, file.filename)
-    with open(csv_path, "wb") as f:
-        f.write(await file.read())
-
-    # Load CSV into DataFrame
-    df = pd.read_csv(csv_path)
-
-    # Generate profiling report
-    profile = ProfileReport(df, title=f"Profiling Report - {file.filename}", explorative=True)
-
-    # Save HTML report in SAVE_DIR
-    html_filename = f"{os.path.splitext(file.filename)[0]}_profile.html"
-    html_path = os.path.join(SAVE_DIR, html_filename)
-    print(html_path)
-    profile.to_file(html_path)
-
-    # Return HTML content directly
-    html_content = profile.to_html()
-    return HTMLResponse(content=html_content, status_code=200)
-
-
-@router.get("/profile/data-profile-report", response_class=HTMLResponse)
-def profile_from_path(csv_path: str):
-
-    UPLOAD_DIR = "D:\\Hackathon-2025\\DataProfilingAPI\\src\\data\\"
-    REPORT_DIR = "D:\\Hackathon-2025\\DataProfilingAPI\\src\\data\\reports\\"
-
-    router.mount("/reports", StaticFiles(directory=REPORT_DIR), name="reports")
-
 @router.post("/profile/upload/save")
 async def upload_profile(file: UploadFile = File(...)):
-    REPORT_DIR = "D:\\Hackathon-2025\\DataProfilingAPI\\src\\data\\reports\\"
-    REPORT_DIR_HTML="D:\\Hackathon-2025\\DataProfiling\\data-profiling\\public\\reports"
+    REPORT_DIR = CONFIG_VALUE.CSV_UPLOAD_DIR
+    REPORT_DIR_HTML=CONFIG_VALUE.REPORT_DIR_HTML
+
     contents = await file.read()
     print(contents)
     print(file.filename)
@@ -99,7 +57,7 @@ async def upload_profile(file: UploadFile = File(...)):
 
     return JSONResponse({"filename": html_file})
 
-@router.post("/analyze/")
+@router.post("/analyze/sentivity")
 async def analyze_csv(file: UploadFile = File(...)):
     try:
         # Save uploaded CSV temporarily
@@ -157,63 +115,45 @@ async def analyze_csv(file: UploadFile = File(...)):
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
-def ask_dataset_nl(df: pd.DataFrame, question: str):
-    """
-    Ask natural language questions about the uploaded dataset using the new OpenAI client.
-    """
-    # Take a preview to help GPT understand dataset structure
-    data_preview = df.head(50).to_csv(index=False)
-
-    prompt = f"""
-You are a Python data assistant.
-I have a dataset preview (first 50 rows):
-
-{data_preview}
-
-Write Python code to answer this question: "{question}".
-Store the result in a variable named `result`.
-Use only the dataframe `df`.
-Do not include explanations or comments.
-"""
-
-    # Use the new client.chat.completions.create interface
-    response = client.chat.completions.create(
-        model="gpt-3.5-turbo",
-        messages=[
-            {"role": "system", "content": "You are a Python data assistant."},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0
-    )
-
-    code = response.choices[0].message.content
-
-    # Execute the code safely
-    local_vars = {"df": df}
-    try:
-        exec(code, {}, local_vars)
-        return local_vars.get("result", "No result found")
-    except Exception as e:
-        return f"Error executing code: {e}"
-
-
 # API endpoint to upload dataset and ask question
 @router.post("/ask")
-async def ask_question(file: UploadFile = File(...), question: str = Form(...)):
-    try:
-        contents = await file.read()
-        df = pd.read_csv(BytesIO(contents))
-        answer = ask_dataset_nl(df, question)
-        return {"question": question, "answer": str(answer)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+async def ask_question(question: str = Form(...)):
+    """
+    Ask a question based on the uploaded dataset.
+    """
+    file_path=CONFIG_VALUE.CSV_UPLOAD_DIR
+    DATAFRAME = pd.read_csv(file_path)
+    if DATAFRAME is None:
+        return {"error": "Please upload a CSV file first using /upload_csv."}
+
+    # Show sample of data to the model (head(15) for brevity)
+    data_preview = DATAFRAME.head(15).to_string(index=False)
+
+    # Construct prompt
+    prompt = f"""
+    You are a data analysis assistant.
+    Here's a preview of the dataset (first 15 rows):
+
+    {data_preview}
+
+    Now answer this question about the dataset:
+    {question}
+    """
+
+    # Use Gemini 1.5 Pro (free-tier supported)
+    model = genai.GenerativeModel("models/gemini-2.0-flash")
+
+    # Generate answer
+    response = model.generate_content(prompt)
+
+    return {"answer": response.text}
 
 @router.get("/reports/list")
 def list_reports():
     """
     Read all HTML files from REPORTS_FOLDER and return as JSON.
     """
-    REPORT_DIR_HTML = "D:\\Hackathon-2025\\DataProfiling\\data-profiling\\public\\reports\\"
+    REPORT_DIR_HTML = CONFIG_VALUE.REPORT_DIR_HTML
     try:
         files = [f for f in os.listdir(REPORT_DIR_HTML) if f.endswith(".html")]
         return {"reports": files}
@@ -221,3 +161,75 @@ def list_reports():
         return {"error": f"Folder '{REPORT_DIR_HTML}' not found."}
     except Exception as e:
         return {"error": str(e)}
+
+def get_prompt_from_dataframe(df: pd.DataFrame, question: str, history: list):
+    """
+    Build a contextual prompt combining the data and chat history.
+    """
+    preview = df.head(15).to_string(index=False)
+    history_text = "\n".join(
+        [f"User: {h['question']}\nAssistant: {h['answer']}" for h in history]
+    )
+
+    prompt = f"""
+You are a data analyst assistant that answers questions based on a CSV dataset.
+
+Here is a preview of the dataset (first 15 rows):
+
+{preview}
+
+Previous conversation:
+{history_text}
+
+Now answer this question:
+{question}
+"""
+    return prompt
+
+@router.post("/analyze/chat/stream")
+async def analyze_chat(
+    file: UploadFile = None,
+    question: str = Form(...),
+    chat_history: str = Form("[]"),
+):
+    """
+    Upload CSV + question + chat history and get Gemini's streaming answer.
+    """
+    try:
+        # Parse chat history JSON
+        history = json.loads(chat_history)
+
+        # If new file uploaded, read from it
+        if file:
+            file_bytes = await file.read()
+            df = pd.read_csv(io.BytesIO(file_bytes))
+        else:
+            # No file reuploaded — reuse old context (not persisted in this demo)
+            return JSONResponse(
+                {"error": "Please upload a CSV file first."}, status_code=400
+            )
+
+        # Build prompt
+        prompt = get_prompt_from_dataframe(df, question, history)
+
+        # Initialize model
+        model = genai.GenerativeModel("models/gemini-2.0-flash")
+
+        # Stream response from Gemini
+        def stream_response():
+            response_stream = model.generate_content(
+                prompt,
+                stream=True,
+            )
+            full_text = ""
+            for chunk in response_stream:
+                if chunk.text:
+                    full_text += chunk.text
+                    yield chunk.text  # send partial response live
+            # Return final JSON block for frontend
+            yield f"\n\n{{\"final_answer\": {json.dumps(full_text)}}}"
+
+        return StreamingResponse(stream_response(), media_type="text/plain")
+
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
